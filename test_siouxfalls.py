@@ -1,0 +1,353 @@
+#!/usr/bin/env python3
+"""
+SiouxFalls benchmark test for the iTAPAS implementation (Xie & Xie, 2016).
+
+Parameters follow Section 7 / Procedure 5 of the paper:
+  - Convergence criterion : relative gap ≤ 1e-6
+  - μ (cost effective)    : 0.5   (MU_PAS_MATCH)
+  - ν (flow effective)    : 0.25  (NU_FLOW_EFFECTIVE)
+  - Inner refinement      : 20 iterations per major iteration (Step 2)
+  - BPR                   : t(v) = FFT × (1 + 0.15 × (v/cap)⁴)
+
+Maximum-entropy path flows are extracted from the converged origin-based
+link flows (obflow) using proportional node-splitting (Bar-Gera 2010, Eq. 24):
+  at each node n for origin r, flow to successor k is allocated as
+  x^r_{nk} / Σ_k x^r_{nk}  (proportional to origin-based link flows).
+"""
+
+import sys
+import os
+import time
+import math
+import csv
+import networkx as nx
+from typing import Dict, List, Tuple
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'src'))
+from rapidxpy.scripts.core.tapas import TAPAS
+
+# ── Paper parameters ────────────────────────────────────────────────────────
+ACCURACY  = 1e-6    # relative gap convergence criterion (Section 7)
+MAX_ITER  = 1000    # iteration budget
+VERBOSE   = True    # log each iteration
+
+MIN_PATH_FLOW = 1e-6   # minimum path flow to record in CSV
+
+
+# ── Network parsing ──────────────────────────────────────────────────────────
+
+def parse_network(net_file: str) -> List[Dict]:
+    """Parse a TNTP network file (SiouxFalls format)."""
+    links = []
+    in_data = False
+    with open(net_file) as f:
+        for line in f:
+            line = line.strip()
+            if '<END OF METADATA>' in line:
+                in_data = True
+                continue
+            if not in_data or not line or line.startswith('~') or line.startswith('<'):
+                continue
+            parts = line.rstrip(';').split()
+            if len(parts) < 7:
+                continue
+            try:
+                links.append({
+                    'from'    : int(parts[0]),
+                    'to'      : int(parts[1]),
+                    'capacity': float(parts[2]),
+                    'length'  : float(parts[3]),
+                    'FFT'     : float(parts[4]),
+                    'alpha'   : float(parts[5]),   # b   in TNTP = 0.15
+                    'beta'    : float(parts[6]),   # power in TNTP = 4.0
+                    'flow'    : 0.0,
+                    'cost'    : float(parts[4]),   # initialise to FFT
+                    'dcost'   : 0.0,
+                })
+            except (ValueError, IndexError):
+                continue
+    return links
+
+
+def parse_trips(trips_file: str) -> Dict[Tuple[int, int], float]:
+    """Parse a TNTP OD demand file."""
+    demand: Dict[Tuple[int, int], float] = {}
+    origin = None
+    with open(trips_file) as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith('<'):
+                continue
+            if line.startswith('Origin'):
+                origin = int(line.split()[1])
+                continue
+            if origin is not None and ':' in line:
+                for entry in line.split(';'):
+                    entry = entry.strip()
+                    if ':' not in entry:
+                        continue
+                    dest_s, flow_s = entry.split(':', 1)
+                    try:
+                        dest = int(dest_s.strip())
+                        flow = float(flow_s.strip())
+                        if flow > 0.0:
+                            demand[(origin, dest)] = flow
+                    except ValueError:
+                        pass
+    return demand
+
+
+# ── BPR cost function ─────────────────────────────────────────────────────────
+
+def bpr_cost(data: Dict, flow: float) -> Tuple[float, float]:
+    """
+    Bureau of Public Roads (BPR) performance function.
+      t(v)  = FFT × (1 + α × (v / cap)^β)
+      t'(v) = FFT × α × β × v^(β-1) / cap^β
+    """
+    fft      = data.get('FFT', 1.0)
+    alpha    = data.get('alpha', 0.15)
+    beta     = data.get('beta', 4.0)
+    capacity = data.get('capacity', 1.0)
+
+    if capacity <= 0.0 or flow < 0.0:
+        return fft, 0.0
+    try:
+        ratio = flow / capacity
+        cost  = fft * (1.0 + alpha * math.pow(ratio, beta))
+        if beta >= 1.0 and flow > 0.0:
+            dcost = fft * alpha * beta * math.pow(flow, beta - 1.0) / math.pow(capacity, beta)
+        else:
+            dcost = 0.0
+        return cost, dcost
+    except (ValueError, OverflowError):
+        return fft, 0.0
+
+
+# ── Graph construction ────────────────────────────────────────────────────────
+
+def build_graph(links: List[Dict]) -> nx.DiGraph:
+    G = nx.DiGraph()
+    for lk in links:
+        attrs = {k: v for k, v in lk.items() if k not in ('from', 'to')}
+        G.add_edge(lk['from'], lk['to'], **attrs)
+    return G
+
+
+# ── Maximum-entropy path flow extraction ─────────────────────────────────────
+
+def extract_max_entropy_paths(
+    graph: nx.DiGraph,
+    demand: Dict[Tuple[int, int], float],
+    from_cent: Dict[int, int],
+    to_cent: Dict[int, int],
+) -> List[Dict]:
+    """
+    Extract maximum-entropy path flows from the equilibrium origin-based link flows.
+
+    Method (Bar-Gera 2010, Eq. 24 — proportional routing):
+      For origin r at node n, the split ratio toward successor k is
+          p(n→k | r) = x^r_{nk} / Σ_k x^r_{nk}
+      where x^r_{nk} = obflow[(n,k)][r].
+
+    Since origin-r's flow serves all destinations simultaneously, the raw
+    proportional weights reaching destination s sum to less than 1.  They are
+    normalised per OD pair so that Σ h_p = q_{rs}, giving the correct
+    maximum-entropy path flows consistent with the UE link volumes.
+    """
+    records: List[Dict] = []
+    path_id = 0
+
+    for (orig_zone, dest_zone), demand_val in sorted(demand.items()):
+        if demand_val <= MIN_PATH_FLOW:
+            continue
+        orig_node = from_cent.get(orig_zone)
+        dest_node = to_cent.get(dest_zone)
+        if orig_node is None or dest_node is None or orig_node == dest_node:
+            continue
+
+        # ── Phase 1: DFS collecting unnormalised path weights ──────────────
+        # weight = product of split ratios p(n→k|r) along the path
+        unnorm: List[Tuple[List[int], float]] = []
+        stack = [(orig_node, [orig_node], 1.0, frozenset([orig_node]))]
+
+        while stack:
+            node, path_nodes, weight, visited = stack.pop()
+
+            if node == dest_node:
+                if weight > 0.0:
+                    unnorm.append((path_nodes, weight))
+                continue
+
+            out: List[Tuple[int, float]] = []
+            total = 0.0
+            for succ in graph.successors(node):
+                if succ in visited:
+                    continue
+                try:
+                    f = graph.edges[node, succ].get('obflow', {}).get(orig_node, 0.0)
+                except KeyError:
+                    continue
+                if f > MIN_PATH_FLOW:
+                    out.append((succ, f))
+                    total += f
+
+            if not out or total <= MIN_PATH_FLOW:
+                continue
+
+            for succ, f in out:
+                child_weight = weight * (f / total)
+                if child_weight > 0.0:
+                    stack.append((succ, path_nodes + [succ], child_weight, visited | {succ}))
+
+        if not unnorm:
+            continue
+
+        # ── Phase 2: normalise → Σ h_p = demand_val ───────────────────────
+        weight_sum = sum(w for _, w in unnorm)
+        if weight_sum <= 0.0:
+            continue
+        scale = demand_val / weight_sum
+
+        for path_nodes, w in unnorm:
+            path_flow = w * scale
+            if path_flow > MIN_PATH_FLOW:
+                path_id += 1
+                records.append({
+                    'path_id'    : path_id,
+                    'origin'     : orig_zone,
+                    'destination': dest_zone,
+                    'nodes'      : ' -> '.join(str(n) for n in path_nodes),
+                    'flow'       : round(path_flow, 6),
+                })
+
+    return records
+
+
+# ── Benchmark comparison ──────────────────────────────────────────────────────
+
+def compare_benchmark(graph: nx.DiGraph, flow_file: str) -> Dict:
+    """Compare modelled link volumes against SiouxFalls_flow.tntp reference."""
+    ref: Dict[Tuple[int, int], float] = {}
+    with open(flow_file) as f:
+        next(f)   # skip header
+        for line in f:
+            parts = line.strip().split()
+            if len(parts) >= 3:
+                try:
+                    ref[(int(parts[0]), int(parts[1]))] = float(parts[2])
+                except ValueError:
+                    pass
+
+    rel_errors = []
+    for (u, v), ref_vol in ref.items():
+        if graph.has_edge(u, v):
+            model_vol = graph.edges[u, v].get('flow', 0.0)
+            rel_errors.append(abs(model_vol - ref_vol) / max(abs(ref_vol), 1.0))
+
+    return {
+        'links'         : len(rel_errors),
+        'mean_rel_error': sum(rel_errors) / len(rel_errors) if rel_errors else float('inf'),
+        'max_rel_error' : max(rel_errors) if rel_errors else float('inf'),
+    }
+
+
+# ── Main ──────────────────────────────────────────────────────────────────────
+
+def main():
+    base   = os.path.dirname(os.path.abspath(__file__))
+    sf_dir = os.path.join(base, 'SiouxFalls')
+
+    net_file   = os.path.join(sf_dir, 'SiouxFalls_net.tntp')
+    trips_file = os.path.join(sf_dir, 'SiouxFalls_trips.tntp')
+    flow_file  = os.path.join(sf_dir, 'SiouxFalls_flow.tntp')
+    out_csv    = os.path.join(base, 'siouxfalls_path_flows.csv')
+
+    sep = '=' * 62
+    print(sep)
+    print('  SiouxFalls iTAPAS Benchmark  (Xie & Xie, 2016)')
+    print(sep)
+
+    # ── 1. Parse ──────────────────────────────────────────────
+    print('\n[1/5] Parsing network and OD demand...')
+    links  = parse_network(net_file)
+    demand = parse_trips(trips_file)
+    graph  = build_graph(links)
+    nodes  = sorted(graph.nodes())
+    # For SiouxFalls: zones == nodes
+    from_cent = {n: n for n in nodes}
+    to_cent   = {n: n for n in nodes}
+
+    print(f'      Nodes     : {graph.number_of_nodes()}')
+    print(f'      Links     : {graph.number_of_edges()}')
+    print(f'      OD pairs  : {len(demand)}')
+    print(f'      Total dem : {sum(demand.values()):.0f}')
+
+    # ── 2. Run iTAPAS ─────────────────────────────────────────
+    print(f'\n[2/5] Running iTAPAS  (accuracy={ACCURACY:.0e}, max_iter={MAX_ITER})')
+    print(f'      Parameters from Xie & Xie (2016):')
+    print(f'        μ (cost effective) = 0.5,  ν (flow effective) = 0.25')
+    print(f'        Inner refinement   = 20 passes per major iteration')
+    print()
+
+    wall_start = time.perf_counter()
+
+    result = TAPAS(
+        graph         = graph,
+        from_cent     = from_cent,
+        to_cent       = to_cent,
+        demand        = demand,
+        cost_function = bpr_cost,
+        max_iter      = MAX_ITER,
+        accuracy      = ACCURACY,
+        verbose       = VERBOSE,
+        proportions   = False,   # obflow is always tracked; od_flow not needed here
+    )
+
+    wall_time = time.perf_counter() - wall_start
+    solved_graph, tstt, sp_edges, eodtt, gap, iterations = result
+
+    # ── 3. Convergence summary ────────────────────────────────
+    print(f'\n[3/5] Convergence summary')
+    print(f'      Iterations  : {iterations}')
+    print(f'      Final gap   : {gap:.4e}')
+    print(f'      TSTT        : {tstt:.4f}')
+    print(f'      Wall-clock  : {wall_time:.3f} s')
+
+    # ── 4. Benchmark comparison ───────────────────────────────
+    print(f'\n[4/5] Comparing link volumes against SiouxFalls_flow.tntp...')
+    stats = compare_benchmark(solved_graph, flow_file)
+    print(f'      Links checked     : {stats["links"]}')
+    print(f'      Mean relative err : {stats["mean_rel_error"]:.4%}')
+    print(f'      Max  relative err : {stats["max_rel_error"]:.4%}')
+
+    # ── 5. Maximum-entropy path flows ─────────────────────────
+    print(f'\n[5/5] Extracting maximum-entropy path flows...')
+    t_path = time.perf_counter()
+    path_records = extract_max_entropy_paths(solved_graph, demand, from_cent, to_cent)
+    t_path = time.perf_counter() - t_path
+
+    total_demand    = sum(demand.values())
+    assigned_flow   = sum(r['flow'] for r in path_records)
+    print(f'      Paths found   : {len(path_records)}')
+    print(f'      Total demand  : {total_demand:.1f}')
+    print(f'      Assigned flow : {assigned_flow:.1f}')
+    print(f'      Coverage      : {assigned_flow / total_demand:.4%}')
+    print(f'      Extraction    : {t_path:.3f} s')
+
+    # Save CSV
+    with open(out_csv, 'w', newline='') as f:
+        writer = csv.DictWriter(f, fieldnames=['path_id', 'origin', 'destination', 'nodes', 'flow'])
+        writer.writeheader()
+        writer.writerows(path_records)
+    print(f'      Saved to      : {out_csv}')
+
+    # ── Final summary ─────────────────────────────────────────
+    print(f'\n{sep}')
+    print(f'  Total wall-clock time  : {wall_time + t_path:.3f} s')
+    print(f'  Relative gap achieved  : {gap:.4e}  (target: {ACCURACY:.0e})')
+    print(sep)
+
+
+if __name__ == '__main__':
+    main()
