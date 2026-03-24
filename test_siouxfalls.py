@@ -258,10 +258,12 @@ def main():
     base   = os.path.dirname(os.path.abspath(__file__))
     sf_dir = os.path.join(base, 'SiouxFalls')
 
-    net_file   = os.path.join(sf_dir, 'SiouxFalls_net.tntp')
-    trips_file = os.path.join(sf_dir, 'SiouxFalls_trips.tntp')
-    flow_file  = os.path.join(sf_dir, 'SiouxFalls_flow.tntp')
-    out_csv    = os.path.join(base, 'siouxfalls_path_flows.csv')
+    net_file       = os.path.join(sf_dir, 'SiouxFalls_net.tntp')
+    trips_file     = os.path.join(sf_dir, 'SiouxFalls_trips.tntp')
+    flow_file      = os.path.join(sf_dir, 'SiouxFalls_flow.tntp')
+    out_csv        = os.path.join(base, 'siouxfalls_path_flows.csv')
+    out_link_csv   = os.path.join(base, 'siouxfalls_ue_link_flows.csv')
+    out_entropy    = os.path.join(base, 'siouxfalls_entropy.txt')
 
     sep = '=' * 62
     print(sep)
@@ -308,21 +310,52 @@ def main():
     solved_graph, tstt, sp_edges, eodtt, gap, iterations = result
 
     # ── 3. Convergence summary ────────────────────────────────
-    print(f'\n[3/5] Convergence summary')
+    entropy  = solved_graph.graph.get('entropy',  0.0)
+    prop_gap = solved_graph.graph.get('prop_gap', 0.0)
+    print(f'\n[3/6] Convergence summary')
     print(f'      Iterations  : {iterations}')
     print(f'      Final gap   : {gap:.4e}')
     print(f'      TSTT        : {tstt:.4f}')
+    print(f'      Entropy     : {entropy:.4f}')
+    print(f'      Prop gap Gp : {prop_gap:.4e}')
     print(f'      Wall-clock  : {wall_time:.3f} s')
 
     # ── 4. Benchmark comparison ───────────────────────────────
-    print(f'\n[4/5] Comparing link volumes against SiouxFalls_flow.tntp...')
+    print(f'\n[4/6] Comparing link volumes against SiouxFalls_flow.tntp...')
     stats = compare_benchmark(solved_graph, flow_file)
     print(f'      Links checked     : {stats["links"]}')
     print(f'      Mean relative err : {stats["mean_rel_error"]:.4%}')
     print(f'      Max  relative err : {stats["max_rel_error"]:.4%}')
 
-    # ── 5. Maximum-entropy path flows ─────────────────────────
-    print(f'\n[5/5] Extracting maximum-entropy path flows...')
+    # ── 5. Save UE link flows ─────────────────────────────────
+    print(f'\n[5/6] Saving UE link flows...')
+    with open(out_link_csv, 'w', newline='') as f:
+        writer = csv.writer(f)
+        writer.writerow(['from_node', 'to_node', 'flow', 'cost', 'FFT', 'capacity'])
+        for u, v, data in sorted(solved_graph.edges(data=True)):
+            writer.writerow([
+                u, v,
+                round(data.get('flow', 0.0), 6),
+                round(data.get('cost', 0.0), 8),
+                data.get('FFT', 0.0),
+                data.get('capacity', 0.0),
+            ])
+    print(f'      Saved to      : {out_link_csv}')
+
+    # Save entropy summary
+    with open(out_entropy, 'w') as f:
+        f.write('Network         : SiouxFalls\n')
+        f.write('Algorithm       : iTAPAS (Xie & Xie, 2016)\n')
+        f.write(f'Iterations      : {iterations}\n')
+        f.write(f'Final gap       : {gap:.6e}\n')
+        f.write(f'TSTT            : {tstt:.4f}\n')
+        f.write(f'Entropy (Eq.24) : {entropy:.6f}\n')
+        f.write(f'Prop gap Gp     : {prop_gap:.6e}\n')
+        f.write(f'Wall-clock (s)  : {wall_time:.3f}\n')
+    print(f'      Entropy txt   : {out_entropy}')
+
+    # ── 6. Maximum-entropy path flows ─────────────────────────
+    print(f'\n[6/6] Extracting maximum-entropy path flows...')
     t_path = time.perf_counter()
     path_records = extract_max_entropy_paths(solved_graph, demand, from_cent, to_cent)
     t_path = time.perf_counter() - t_path
@@ -335,7 +368,7 @@ def main():
     print(f'      Coverage      : {assigned_flow / total_demand:.4%}')
     print(f'      Extraction    : {t_path:.3f} s')
 
-    # Save CSV
+    # Save path-flow CSV
     with open(out_csv, 'w', newline='') as f:
         writer = csv.DictWriter(f, fieldnames=['path_id', 'origin', 'destination', 'nodes', 'flow'])
         writer.writeheader()
@@ -346,6 +379,7 @@ def main():
     print(f'\n{sep}')
     print(f'  Total wall-clock time  : {wall_time + t_path:.3f} s')
     print(f'  Relative gap achieved  : {gap:.4e}  (target: {ACCURACY:.0e})')
+    print(f'  Entropy (Eq. 24)       : {entropy:.4f}')
     print(sep)
 
 

@@ -1,5 +1,6 @@
 import networkx as nx
 import time
+import random
 from typing import Dict, List, Tuple, Callable, Optional, Any, Set
 from dataclasses import dataclass, field
 from collections import defaultdict
@@ -10,6 +11,7 @@ import numba
 
 # --- Configuration ---
 EPSILON = 1e-9
+MIN_SHIFT = 1e-14  # minimum shift execution threshold (lower than EPSILON to avoid stalls)
 MAX_MCS_DEPTH = 1000
 MAX_PATH_NODES = 10000
 MAX_REFINE_SUB_ITER = 5
@@ -127,6 +129,8 @@ class TAPASAlgorithm:
         self.iterations: int = 0
         self.sp_edges: Dict[Tuple[Any, Any], Tuple[Tuple[Any, Any], ...]] = {}
         self.eodtt: Dict[Tuple[Any, Any], float] = {}
+        self.entropy: float = 0.0
+        self.prop_gap: float = 0.0
 
         if verbose:
             logger.setLevel(logging.INFO)
@@ -339,6 +343,36 @@ class TAPASAlgorithm:
             for node in spt_path_to_j:
                 l[node] = -1
 
+            # Fast-path: if i_node is already on the SPT (labeled -1), the correct
+            # PAS is immediate — p̃ = i_node, e1 = SPT[i:j], e2 = [(i,j)].
+            # Running MFS from i_node would pick its SPT predecessor as the connection
+            # node, creating segments that share the (pred→i) edge (violates disjointness).
+            if l.get(i_node, 0) == -1:
+                try:
+                    idx = spt_path_to_j.index(i_node)
+                except ValueError:
+                    break
+                e1_nodes = spt_path_to_j[idx:]   # [i_node, ..., j_node]
+                if len(e1_nodes) < 2:
+                    break
+                e1_edges = tuple(zip(e1_nodes[:-1], e1_nodes[1:]))
+                e2_edges = ((i_node, j_node),)
+
+                cost_e1 = self._calculate_path_cost(e1_edges)
+                cost_e2 = self._calculate_path_cost(e2_edges)
+                if cost_e1 == float('inf') or cost_e2 == float('inf'):
+                    break
+                if abs(cost_e1 - cost_e2) < EPSILON:
+                    return None  # already equilibrated
+
+                pas = PAS(e1=e1_edges, e2=e2_edges, o=origin_node_orig,
+                          conn_node=i_node, cost_diff=abs(cost_e2 - cost_e1))
+                shift = self._calculate_shift_value(pas)
+                if abs(shift) > MIN_SHIFT:
+                    self._shift_flow(pas, shift)
+                    self._update_affected_edge_costs(set(e1_edges) | set(e2_edges))
+                return pas
+
             n = i_node  # next scanning node
 
             depth = 0
@@ -353,7 +387,7 @@ class TAPASAlgorithm:
                         try:
                             flow = self.graph.edges[pred, n].get(
                                 'obflow', {}).get(origin_node_orig, 0.0)
-                            if flow > EPSILON and flow > best_flow:
+                            if flow > 1e-12 and flow > best_flow:
                                 best_flow = flow
                                 best_m = pred
                         except KeyError:
@@ -378,8 +412,51 @@ class TAPASAlgorithm:
                     except ValueError:
                         break
                     e1_nodes = spt_path_to_j[idx:]   # [p̃_t, ..., j]
+
                     if len(e1_nodes) < 2:
-                        break
+                        # p_tilde == j_node: the backward search hit the head of the
+                        # potential link itself.  This forms a cycle:
+                        #   j_node →(Q chain)→ i_node →(potential link)→ j_node
+                        # Reconstruct and remove the minimum cycle flow, then restart.
+                        cyc_nodes: List[Any] = [j_node]
+                        cyc_cur = j_node
+                        cyc_seen: Set[Any] = {j_node}
+                        reached_cyc_i = False
+                        while True:
+                            cyc_nxt = Q.get(cyc_cur)
+                            if cyc_nxt is None or cyc_nxt in cyc_seen:
+                                break
+                            cyc_nodes.append(cyc_nxt)
+                            cyc_seen.add(cyc_nxt)
+                            if cyc_nxt == i_node:
+                                reached_cyc_i = True
+                                break
+                            cyc_cur = cyc_nxt
+
+                        if reached_cyc_i:
+                            # Close cycle with the potential link i_node → j_node
+                            cyc_edges = list(zip(cyc_nodes[:-1], cyc_nodes[1:]))
+                            cyc_edges.append((i_node, j_node))
+                            delta = min(
+                                (self.graph.edges[u, v].get('obflow', {}).get(origin_node_orig, 0.0)
+                                 for u, v in cyc_edges if self.graph.has_edge(u, v)),
+                                default=0.0
+                            )
+                            if delta > MIN_SHIFT:
+                                affected: Set[Tuple[Any, Any]] = set()
+                                for u, v in cyc_edges:
+                                    if self.graph.has_edge(u, v):
+                                        data = self.graph.edges[u, v]
+                                        data.setdefault('obflow', defaultdict(float))
+                                        data['obflow'][origin_node_orig] = max(
+                                            0.0, data['obflow'].get(origin_node_orig, 0.0) - delta)
+                                        affected.add((u, v))
+                                for u, v in affected:
+                                    d = self.graph.edges[u, v]
+                                    d['flow'] = sum(d.get('obflow', {}).values())
+                                self._update_affected_edge_costs(affected)
+                        break  # restart with fresh labels
+
                     e1_edges = tuple(zip(e1_nodes[:-1], e1_nodes[1:]))
 
                     # e2: higher-cost segment traced via Q pointers from p̃_t to i, then potential link
@@ -415,7 +492,7 @@ class TAPASAlgorithm:
 
                     # ── Step 2.2: shift flow immediately ("shift-first") ──
                     shift = self._calculate_shift_value(pas)
-                    if abs(shift) > EPSILON:
+                    if abs(shift) > MIN_SHIFT:
                         self._shift_flow(pas, shift)
                         self._update_affected_edge_costs(set(e1_edges) | set(e2_edges))
                         # If origin flow on (i,j) dropped to 0 the link is equilibrated → done
@@ -433,43 +510,49 @@ class TAPASAlgorithm:
 
                 elif l_mhat == 1:
                     # ── Step 2.3: directed cycle detected; remove minimum cycle flow ──
-                    # Trace cycle from m̂ via Q pointers until we revisit m̂
-                    cycle_nodes: List[Any] = []
-                    cur_c = m_hat
-                    seen_c: Set[Any] = set()
-                    while cur_c not in seen_c:
-                        seen_c.add(cur_c)
-                        cycle_nodes.append(cur_c)
-                        nxt_c = Q.get(cur_c)
-                        if nxt_c is None:
+                    # Walk the Q chain from m̂ to find where the cycle actually closes.
+                    # Nodes before the closure point are a "tail" — only edges strictly
+                    # inside the true cycle should have flow removed.
+                    walk: List[Any] = [m_hat]
+                    seen_walk: Dict[Any, int] = {m_hat: 0}
+                    cur_w = m_hat
+                    cycle_start_idx: Optional[int] = None
+                    while True:
+                        nxt_w = Q.get(cur_w)
+                        if nxt_w is None:
                             break
-                        cur_c = nxt_c
+                        if nxt_w in seen_walk:
+                            cycle_start_idx = seen_walk[nxt_w]
+                            break
+                        seen_walk[nxt_w] = len(walk)
+                        walk.append(nxt_w)
+                        cur_w = nxt_w
 
-                    # Build cycle edges (directed ring)
-                    cycle_edges: List[Tuple[Any, Any]] = list(
-                        zip(cycle_nodes[:-1], cycle_nodes[1:]))
-                    if cycle_nodes and Q.get(cycle_nodes[-1]) == cycle_nodes[0]:
-                        cycle_edges.append((cycle_nodes[-1], cycle_nodes[0]))
+                    if cycle_start_idx is not None:
+                        # Strict cycle: walk[cycle_start_idx:] + closing edge back to entry
+                        cycle_nodes_s = walk[cycle_start_idx:]
+                        cycle_edges_s: List[Tuple[Any, Any]] = list(
+                            zip(cycle_nodes_s[:-1], cycle_nodes_s[1:]))
+                        cycle_edges_s.append((cycle_nodes_s[-1], cycle_nodes_s[0]))
 
-                    if cycle_edges:
                         delta = min(
                             (self.graph.edges[u, v].get('obflow', {}).get(origin_node_orig, 0.0)
-                             for u, v in cycle_edges if self.graph.has_edge(u, v)),
+                             for u, v in cycle_edges_s if self.graph.has_edge(u, v)),
                             default=0.0
                         )
-                        if delta > EPSILON:
-                            affected: Set[Tuple[Any, Any]] = set()
-                            for u, v in cycle_edges:
+                        if delta > MIN_SHIFT:
+                            affected_c: Set[Tuple[Any, Any]] = set()
+                            for u, v in cycle_edges_s:
                                 if self.graph.has_edge(u, v):
                                     data = self.graph.edges[u, v]
                                     data.setdefault('obflow', defaultdict(float))
                                     data['obflow'][origin_node_orig] = max(
                                         0.0, data['obflow'].get(origin_node_orig, 0.0) - delta)
-                                    affected.add((u, v))
-                            for u, v in affected:
+                                    affected_c.add((u, v))
+                            for u, v in affected_c:
                                 d = self.graph.edges[u, v]
                                 d['flow'] = sum(d.get('obflow', {}).values())
-                            self._update_affected_edge_costs(affected)
+                            self._update_affected_edge_costs(affected_c)
 
                     # Go to Step 1: restart with fresh labels
                     break  # exits inner while → outer _attempt loop resets l and Q
@@ -572,7 +655,7 @@ class TAPASAlgorithm:
 
             # Match found — shift flow for r_0 (iTAPAS: equalise cost for the PAS's origin)
             shift = self._calculate_shift_value(pas)
-            if abs(shift) > EPSILON:
+            if abs(shift) > MIN_SHIFT:
                 self._shift_flow(pas, shift)
                 self._update_affected_edge_costs(set(pas.e1) | set(pas.e2))
                 return True  # shift made → skip MFS for this potential link
@@ -709,8 +792,16 @@ class TAPASAlgorithm:
         deriv1 = self._calculate_path_derivative(pas.e1)
         deriv2 = self._calculate_path_derivative(pas.e2)
         denominator = deriv1 + deriv2
-        if abs(denominator) < EPSILON or deriv1 == float('inf') or deriv2 == float('inf'):
+
+        if deriv1 == float('inf') or deriv2 == float('inf'):
             return 0.0
+
+        if abs(denominator) < EPSILON:
+            # Flat cost curve: shift all available flow to the cheaper segment
+            if cost2 > cost1:
+                return self._get_min_origin_flow(pas.e2, pas.o)
+            else:
+                return -self._get_min_origin_flow(pas.e1, pas.o)
 
         # Full Newton step: equalizes costs in one step
         shift = (cost2 - cost1) / denominator
@@ -729,7 +820,7 @@ class TAPASAlgorithm:
     # --- _shift_flow (Corrected v11) ---
     def _shift_flow(self, pas: PAS, shift_value: float) -> bool:
         """Applies the flow shift to the graph for a given PAS."""
-        if abs(shift_value) < EPSILON:
+        if abs(shift_value) < MIN_SHIFT:
             return False
         if pas.o is None:
             logger.error(f"Shift Flow Error: PAS has None origin: {pas}")
@@ -811,20 +902,75 @@ class TAPASAlgorithm:
                 return 0.0
         return max(0.0, min_flow) if min_flow != float('inf') else 0.0
 
+    def _find_replacement_origin(
+        self,
+        pas: PAS,
+        sorted_origins: List[Any],
+    ) -> Optional[Any]:
+        """
+        Step 2.1 of Procedure 5 (Xie & Xie 2016): when a PAS is stale for its current
+        origin r_0 (no flow on one segment), search up to 50 adjacent origins in the
+        canonical ordered list to find a replacement that carries positive flow on BOTH
+        segments.  Returns the first such origin, or None if none found within 50 steps.
+        """
+        if not sorted_origins:
+            return None
+        try:
+            idx = sorted_origins.index(pas.o)
+        except ValueError:
+            return None
+        n = len(sorted_origins)
+        for i in range(1, 51):
+            candidate = sorted_origins[(idx + i) % n]
+            if candidate == pas.o:
+                continue
+            if (self._get_min_origin_flow(pas.e1, candidate) > EPSILON and
+                    self._get_min_origin_flow(pas.e2, candidate) > EPSILON):
+                return candidate
+        return None
+
+    def _local_pas_flow_shift(self) -> None:
+        """
+        Step 1.3 of Procedure 5 (Xie & Xie 2016): randomly sample a small number of
+        PASs from P and perform one Newton flow shift for each, to accelerate convergence.
+        Sample size: 100 for small networks (≤ 10 000 OD pairs), 400 for large ones.
+        """
+        if not self.pas_set:
+            return
+        sample_size = 400 if len(self.demand) > 10000 else 40
+        pas_list = list(self.pas_set)
+        if len(pas_list) > sample_size:
+            pas_list = random.sample(pas_list, sample_size)
+        shifted = 0
+        for pas in pas_list:
+            shift = self._calculate_shift_value(pas)
+            if abs(shift) > MIN_SHIFT:
+                if self._shift_flow(pas, shift):
+                    self._update_affected_edge_costs(set(pas.e1) | set(pas.e2))
+                    shifted += 1
+        logger.debug(f"Step 1.3 local PAS shift: sampled {len(pas_list)}, shifted {shifted}.")
+
     def _refine_pas_list(self):
         """
-        Repeats flow-shifting over the PAS set 20 times per major iteration,
-        matching Step 2 of Procedure 1 (TAPAS / iTAPAS) in Xie & Xie (2016).
+        Step 2 of Procedure 5 (iTAPAS): repeat 20 times per major iteration.
 
-        Each inner pass:
-          2.1  Prune PASs where f_e1=0 or f_e2=0 and t_e1 ≠ t_e2
-               (segment has no total flow but costs still differ → stale, eliminate).
+        Inner pass:
+          2.1  Origin-specific stale check: if f_e1^{r0}=0 or f_e2^{r0}=0 and costs
+               differ, try to swap r0 for one of the next 50 origins in sorted order
+               that has flow on both segments.  If none found, eliminate the PAS.
           2.2  Full Newton flow shift from the higher-cost to the lower-cost segment.
         """
         if not self.pas_set:
             return
 
         PAS_REFINEMENT_ITERATIONS = 20
+
+        # Canonical sorted list of all origin nodes used for the origin-swap search.
+        try:
+            sorted_origins: List[Any] = sorted(self.from_cent.values())
+        except TypeError:
+            sorted_origins = list(self.from_cent.values())
+
         logger.debug(
             f"Refining {len(self.pas_set)} PAS over {PAS_REFINEMENT_ITERATIONS} inner iterations...")
 
@@ -834,34 +980,402 @@ class TAPASAlgorithm:
 
             pas_changed_count = 0
             to_remove: Set[PAS] = set()
+            to_add:    List[PAS] = []
 
             for pas in list(self.pas_set):
                 if pas not in self.pas_set:
                     continue
 
-                # Step 2.1: prune stale PASs
-                f_e1 = self._get_min_total_flow(pas.e1)
-                f_e2 = self._get_min_total_flow(pas.e2)
+                # Step 2.1: origin-specific stale check (f^{r0}_{e1} or f^{r0}_{e2} = 0)
+                f_e1_r0 = self._get_min_origin_flow(pas.e1, pas.o)
+                f_e2_r0 = self._get_min_origin_flow(pas.e2, pas.o)
                 cost_e1 = self._calculate_path_cost(pas.e1)
                 cost_e2 = self._calculate_path_cost(pas.e2)
-                if (f_e1 <= EPSILON or f_e2 <= EPSILON) and abs(cost_e1 - cost_e2) > EPSILON:
+
+                if (f_e1_r0 <= EPSILON or f_e2_r0 <= EPSILON) and abs(cost_e1 - cost_e2) > EPSILON:
+                    # Try to save the PAS by finding an adjacent origin with flow on both segs
+                    new_o = self._find_replacement_origin(pas, sorted_origins)
                     to_remove.add(pas)
+                    if new_o is not None:
+                        swapped = PAS(
+                            e1=pas.e1, e2=pas.e2, o=new_o,
+                            conn_node=pas.conn_node, cost_diff=pas.cost_diff,
+                        )
+                        to_add.append(swapped)
                     continue
 
                 # Step 2.2: full Newton shift
                 shift = self._calculate_shift_value(pas)
-                if abs(shift) > EPSILON:
+                if abs(shift) > MIN_SHIFT:
                     if self._shift_flow(pas, shift):
                         pas_changed_count += 1
                         self._update_affected_edge_costs(set(pas.e1) | set(pas.e2))
 
             for p in to_remove:
                 self._remove_from_pas_set(p)
+            swapped_count = sum(self._add_to_pas_set(p) for p in to_add)
             logger.debug(
                 f"  Inner iter {inner_iter + 1}/{PAS_REFINEMENT_ITERATIONS}: "
-                f"{pas_changed_count} shifted, {len(to_remove)} pruned, "
-                f"{len(self.pas_set)} PAS remaining.")
+                f"{pas_changed_count} shifted, {len(to_remove) - swapped_count} pruned, "
+                f"{swapped_count} origin-swapped, {len(self.pas_set)} PAS remaining.")
     # --- End _refine_pas_list ---
+
+    # --- Procedure 6: Post-process for consistency and proportionality ---
+
+    def _compute_node_flows(self) -> Dict[Any, Dict[Any, float]]:
+        """
+        Compute η_j^r = total origin-r inflow at node j, for all origins r and nodes j.
+        For the origin node r itself, η_r^r = total demand generated from origin r.
+        Used by Procedure 6 (Xie & Xie 2016) and the entropy formula (Eq. 24).
+        """
+        eta: Dict[Any, Dict[Any, float]] = {}
+        for u, v, data in self.graph.edges(data=True):
+            for r, x in data.get('obflow', {}).items():
+                if x > 0.0:
+                    if r not in eta:
+                        eta[r] = {}
+                    eta[r][v] = eta[r].get(v, 0.0) + x
+        # Origin node: set η_r^r = total demand generated from origin r
+        for orig_zone, orig_node in self.from_cent.items():
+            total_d = sum(
+                d for (oz, _), d in self.demand.items() if oz == orig_zone and d > 0.0
+            )
+            if total_d > 0.0:
+                if orig_node not in eta:
+                    eta[orig_node] = {}
+                eta[orig_node][orig_node] = total_d
+        return eta
+
+    def _compute_link_proportions(
+        self, eta: Dict[Any, Dict[Any, float]]
+    ) -> Dict[Tuple[Any, Any], Dict[Any, float]]:
+        """
+        Compute φ_ij^r = x_ij^r / η_j^r (link approach proportion at head node j).
+        Used in Eq. 19 of Xie & Xie (2016) to calculate segment flows.
+        """
+        phi: Dict[Tuple[Any, Any], Dict[Any, float]] = {}
+        for u, v, data in self.graph.edges(data=True):
+            phi_edge: Dict[Any, float] = {}
+            for r, x in data.get('obflow', {}).items():
+                if x > EPSILON:
+                    eta_v = eta.get(r, {}).get(v, 0.0)
+                    if eta_v > EPSILON:
+                        phi_edge[r] = x / eta_v
+            if phi_edge:
+                phi[(u, v)] = phi_edge
+        return phi
+
+    def _compute_segment_flow_g(
+        self,
+        segment: Tuple[Tuple[Any, Any], ...],
+        origin: Any,
+        eta: Dict[Any, Dict[Any, float]],
+        phi: Dict[Tuple[Any, Any], Dict[Any, float]],
+    ) -> float:
+        """
+        Compute g_e^r = η_{e_h}^r × ∏_{(i,j)∈e} φ_ij^r  (Eq. 19, Xie & Xie 2016).
+        Represents the proportional segment flow for origin r on segment e.
+        """
+        if not segment:
+            return 0.0
+        head_node = segment[-1][1]
+        eta_head = eta.get(origin, {}).get(head_node, 0.0)
+        if eta_head <= EPSILON:
+            return 0.0
+        prod = 1.0
+        for link in segment:
+            pv = phi.get(link, {}).get(origin, 0.0)
+            if pv <= EPSILON:
+                return 0.0
+            prod *= pv
+        return eta_head * prod
+
+    def _find_consistency_pas(self) -> int:
+        """
+        Procedure 6, Step 1: identify and add PASs for consistent but empty optimal paths.
+
+        For every origin r and every link (i,j) that carries zero origin-r flow,
+        checks whether the link lies on an optimal path:
+            dist_r[i] + cost(i,j) ≈ dist_r[j]
+        If so, creates PAS(e1=SPT_path[i→j], e2=[(i,j)]) so the proportionality
+        loop can spread flow onto the currently-empty segment.
+
+        Returns the number of new PASs added.
+        """
+        new_count = 0
+        cost_tol_rel = 1e-6  # relative tolerance for optimality check
+
+        for orig_zone, orig_node in self.from_cent.items():
+            # skip origins with no demand
+            total_d = sum(
+                d for (oz, _), d in self.demand.items() if oz == orig_zone and d > 0.0
+            )
+            if total_d <= 0.0:
+                continue
+
+            # Shortest-path distances from orig_node using current UE costs
+            try:
+                dist_r: Dict[Any, float] = nx.single_source_dijkstra_path_length(
+                    self.graph, orig_node, weight='cost'
+                )
+            except Exception:
+                continue
+
+            # Build SPT predecessor map: for each reachable node, find the
+            # predecessor that achieves dist_r[node]
+            pred_map: Dict[Any, Optional[Any]] = {orig_node: None}
+            for node in dist_r:
+                if node == orig_node:
+                    continue
+                d_node = dist_r[node]
+                best_pred: Optional[Any] = None
+                for p in self.graph.predecessors(node):
+                    if p not in dist_r:
+                        continue
+                    edge_c = self.graph.edges[p, node].get('cost', float('inf'))
+                    if abs(dist_r[p] + edge_c - d_node) < cost_tol_rel * max(1.0, d_node):
+                        if best_pred is None or dist_r[p] < dist_r[best_pred]:
+                            best_pred = p
+                pred_map[node] = best_pred
+
+            # Cache: node → full SPT path [orig_node, ..., node]
+            path_cache: Dict[Any, Optional[List[Any]]] = {orig_node: [orig_node]}
+
+            def spt_path(dest: Any) -> Optional[List[Any]]:
+                if dest in path_cache:
+                    return path_cache[dest]
+                # Iterative reconstruction to avoid recursion-depth limits
+                chain: List[Any] = []
+                cur: Any = dest
+                while cur is not None and cur not in path_cache:
+                    chain.append(cur)
+                    cur = pred_map.get(cur)  # type: ignore[assignment]
+                if cur is None:
+                    path_cache[dest] = None
+                    return None
+                base = path_cache[cur]
+                if base is None:
+                    path_cache[dest] = None
+                    return None
+                # Fill cache for every node along the reconstructed chain
+                acc = list(base)
+                for node in reversed(chain):
+                    acc = acc + [node]
+                    path_cache[node] = list(acc)
+                return path_cache[dest]
+
+            # Scan every link for zero origin-r flow that lies on an optimal path
+            for i_node, j_node, data in self.graph.edges(data=True):
+                if data.get('obflow', {}).get(orig_node, 0.0) > EPSILON:
+                    continue  # already carries flow — not a missing path
+
+                if i_node not in dist_r or j_node not in dist_r:
+                    continue
+
+                link_cost = data.get('cost', float('inf'))
+                if link_cost == float('inf'):
+                    continue
+
+                dist_j = dist_r[j_node]
+                threshold = cost_tol_rel * max(1.0, dist_j)
+                if abs(dist_r[i_node] + link_cost - dist_j) > threshold:
+                    continue  # not an optimal link for this origin
+
+                # Build e1: SPT sub-path from i_node to j_node
+                path_to_j = spt_path(j_node)
+                if path_to_j is None or i_node not in path_to_j:
+                    continue
+
+                idx = path_to_j.index(i_node)
+                e1_nodes = path_to_j[idx:]   # [i_node, ..., j_node]
+                if len(e1_nodes) < 2:
+                    continue
+                e1_edges = tuple(zip(e1_nodes[:-1], e1_nodes[1:]))
+                e2_edges: Tuple[Tuple[Any, Any], ...] = ((i_node, j_node),)
+
+                if e1_edges == e2_edges:
+                    continue  # trivial single-link SPT — nothing to spread
+
+                new_pas = PAS(
+                    e1=e1_edges, e2=e2_edges,
+                    o=orig_node, conn_node=i_node, cost_diff=0.0
+                )
+                if self._add_to_pas_set(new_pas):
+                    new_count += 1
+
+        return new_count
+
+    def _compute_entropy(self, eta: Dict[Any, Dict[Any, float]]) -> float:
+        """
+        Compute origin-based entropy (Bar-Gera 2010, Eq. 24 of Xie & Xie 2016):
+          E = -Σ_{r∈R} Σ_{(i,j)∈A} x_ij^r · ln(x_ij^r / η_j^r)
+            = Σ_{r∈R} Σ_{(i,j)∈A} x_ij^r · ln(η_j^r / x_ij^r)
+        Larger E → more entropy → more proportional flow distribution.
+        """
+        E = 0.0
+        for u, v, data in self.graph.edges(data=True):
+            for r, x in data.get('obflow', {}).items():
+                if x > EPSILON:
+                    eta_v = eta.get(r, {}).get(v, 0.0)
+                    if eta_v > EPSILON:
+                        ratio = x / eta_v
+                        if ratio > EPSILON:
+                            E -= x * math.log(ratio)
+        return E
+
+    def _post_process_procedure6(
+        self,
+        eps: float = 1e-6,
+        max_outer: int = 100,
+    ) -> Tuple[float, float]:
+        """
+        Post-process for consistency and proportionality — Procedure 6 of Xie & Xie (2016).
+
+        Equalises the proportion of flow on the two segments of each PAS across all origins
+        sharing those segments, then computes the origin-based entropy (Eq. 24).
+
+        Steps:
+          0. Compute node flows η_j^r and link proportions φ_ij^r.
+          1. Consistency search: find and add PASs for optimal links carrying zero flow.
+          2. For each PAS, equalise proportions across R_p (origins with flow on both segments).
+          3. Convergence test: G_p = Σ_{p∈P} max{|ρ−ρ^r|} / |P| < eps → stop.
+
+        Returns:
+          (entropy, G_p)  where entropy is Eq. 24 and G_p is the final proportionality gap.
+        """
+        if not self.pas_set:
+            eta = self._compute_node_flows()
+            return self._compute_entropy(eta), 0.0
+
+        logger.info("--- Running Procedure 6 (post-process: consistency & proportionality) ---")
+
+        G_p = float('inf')
+
+        for outer_iter in range(1, max_outer + 1):
+            # Step 1: consistency search — add PASs for optimal links with zero flow.
+            # Only run on the first iteration; subsequent iterations refine proportions
+            # on the now-expanded PAS set.
+            if outer_iter == 1:
+                n_new = self._find_consistency_pas()
+                if n_new > 0:
+                    logger.info(f"  Procedure 6 Step 1: added {n_new} consistency PASs.")
+
+            # Step 0: compute node flows and link proportions
+            eta = self._compute_node_flows()
+            phi = self._compute_link_proportions(eta)
+
+            G_p_sum = 0.0
+            pas_active = 0
+
+            for pas in list(self.pas_set):
+                if not pas.e1 or not pas.e2:
+                    continue
+
+                # Step 2.0: collect R_p — origins with flow on any PAS link
+                R_p_candidates: Set[Any] = set()
+                for link in list(pas.e1) + list(pas.e2):
+                    if self.graph.has_edge(*link):
+                        for r, x in self.graph.edges[link].get('obflow', {}).items():
+                            if x > EPSILON:
+                                R_p_candidates.add(r)
+
+                # Fix 1: only keep origins that actually traverse a segment
+                # (g_e1^r + g_e2^r > 0).  Origins with zero combined segment flow
+                # contribute nothing and would pollute ρ^r with the arbitrary 0.5
+                # fallback, preventing G_p from converging.
+                g1: Dict[Any, float] = {}
+                g2: Dict[Any, float] = {}
+                rho_r: Dict[Any, float] = {}
+                R_p: Set[Any] = set()
+
+                for r in R_p_candidates:
+                    ge1 = self._compute_segment_flow_g(pas.e1, r, eta, phi)
+                    ge2 = self._compute_segment_flow_g(pas.e2, r, eta, phi)
+                    total_g = ge1 + ge2
+                    if total_g <= EPSILON:
+                        continue  # origin doesn't traverse either segment — skip
+                    g1[r] = ge1
+                    g2[r] = ge2
+                    rho_r[r] = ge1 / total_g
+                    R_p.add(r)
+
+                if len(R_p) < 2:
+                    continue  # need at least two origins to have a proportionality issue
+
+                # Step 2.2: overall PAS proportion ρ (Eq. 21)
+                sum_g1  = sum(g1.values())
+                sum_g12 = sum(g1[r] + g2[r] for r in R_p)
+                if sum_g12 <= EPSILON:
+                    continue
+                rho = sum_g1 / sum_g12
+
+                # Proportion gap for this PAS
+                max_diff = max(abs(rho - rho_r[r]) for r in R_p)
+                G_p_sum += max_diff
+                pas_active += 1
+
+                # Skip shift if already within tolerance
+                if max_diff <= eps:
+                    continue
+
+                # Apply flow adjustments δ^r (Eq. 22)
+                affected: Set[Tuple[Any, Any]] = set()
+                for r in R_p:
+                    total_g_r = g1[r] + g2[r]
+                    delta_r = rho * total_g_r - g1[r]
+                    if abs(delta_r) <= EPSILON:
+                        continue
+                    # Clamp by available origin-based flow on the segment being reduced
+                    if delta_r > 0:
+                        avail = self._get_min_origin_flow(pas.e2, r)
+                        delta_r = min(delta_r, avail)
+                    else:
+                        avail = self._get_min_origin_flow(pas.e1, r)
+                        delta_r = max(delta_r, -avail)
+                    if abs(delta_r) <= EPSILON:
+                        continue
+                    # x_ij^r += δ^r on e1,  -= δ^r on e2
+                    for u, v in pas.e1:
+                        if self.graph.has_edge(u, v):
+                            d = self.graph.edges[u, v]
+                            d.setdefault('obflow', defaultdict(float))
+                            d['obflow'][r] = max(0.0, d['obflow'].get(r, 0.0) + delta_r)
+                            affected.add((u, v))
+                    for u, v in pas.e2:
+                        if self.graph.has_edge(u, v):
+                            d = self.graph.edges[u, v]
+                            d.setdefault('obflow', defaultdict(float))
+                            d['obflow'][r] = max(0.0, d['obflow'].get(r, 0.0) - delta_r)
+                            affected.add((u, v))
+
+                # Step 2.3: update total link flows and immediately refresh η, φ
+                # (Fix 2: stale proportions — paper requires η/φ update after each shift)
+                for u, v in affected:
+                    d = self.graph.edges[u, v]
+                    d['flow'] = sum(d.get('obflow', {}).values())
+                if affected:
+                    eta = self._compute_node_flows()
+                    phi = self._compute_link_proportions(eta)
+
+            # Step 3: convergence test
+            G_p = G_p_sum / pas_active if pas_active > 0 else 0.0
+            logger.info(
+                f"  Procedure 6 iter {outer_iter:3d}: G_p = {G_p:.6e}  (target {eps:.0e},"
+                f" active PASs = {pas_active})"
+            )
+            if G_p <= eps:
+                logger.info(f"Procedure 6 converged in {outer_iter} iterations.")
+                break
+        else:
+            logger.warning(
+                f"Procedure 6 reached max iterations ({max_outer}). Final G_p = {G_p:.6e}"
+            )
+
+        # Final entropy
+        eta_final = self._compute_node_flows()
+        entropy = self._compute_entropy(eta_final)
+        logger.info(f"Procedure 6 complete. Entropy = {entropy:.4f},  G_p = {G_p:.6e}")
+        return entropy, G_p
 
     # --- Proportions Extraction ---
     def _extract_proportions(self) -> Dict[Tuple[Any, Any], Dict[Tuple[Any, Any], float]]:
@@ -926,10 +1440,13 @@ class TAPASAlgorithm:
                     self.tstt, self.sptt, self.gap, _, _ = self._calculate_sp_and_gap()
                     break
 
-                # 5. Refine PAS list (shift flows and update costs)
+                # 5. Step 1.3: local PAS flow shift on a random sample (before 20-pass refinement)
                 if self.pas_set:
-                    # Costs are already updated from _calculate_sp_and_gap before this step
-                    self._refine_pas_list()  # Calls the revised single-pass refinement
+                    self._local_pas_flow_shift()
+
+                # 6. Refine PAS list (Step 2: 20-pass refinement with origin-swap)
+                if self.pas_set:
+                    self._refine_pas_list()
                 else:
                     logger.info(
                         f"Iter {self.iterations}: PAS set empty, skipping refinement.")
@@ -991,6 +1508,13 @@ class TAPASAlgorithm:
                 data=True) if data.get('cost', float('inf')) != float('inf'))
             self.gap = max(0.0, (self.tstt / final_sptt) - 1.0) if final_sptt > EPSILON else (
                 float('inf') if self.tstt > EPSILON else 0.0)
+
+            # Step 4: Post-process for consistency and proportionality (Procedure 6, Appendix C)
+            self.entropy, self.prop_gap = self._post_process_procedure6(
+                eps=max(self.accuracy, 1e-6), max_outer=100
+            )
+            self.graph.graph['entropy']  = self.entropy
+            self.graph.graph['prop_gap'] = self.prop_gap
 
             total_time = time.perf_counter() - start_time
             logger.info("--- TAPAS Algorithm Finished ---")
